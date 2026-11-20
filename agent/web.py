@@ -17,6 +17,8 @@ class AgentWebHandler(BaseHTTPRequestHandler):
 
     config: AgentConfig
     page: bytes
+    # 由 Agent 服务注入：refresh_project_branches 会按需同步远端引用，invalidate_branch_cache 在保存配置后清缓存。
+    branch_source: Any = None
 
     def _write_json(self, data: dict[str, Any], status: int = 200) -> None:
         """Write a UTF-8 JSON response to the browser."""
@@ -31,6 +33,9 @@ class AgentWebHandler(BaseHTTPRequestHandler):
         """Return the editor page or the current local Agent configuration."""
         if self.path == "/api/config":
             self._write_json(self._enriched_config())
+            return
+        if self.path.startswith("/api/branches"):
+            self._write_json(self._branches())
             return
         if self.path.startswith("/api/browse"):
             self._write_json(self._browse())
@@ -51,6 +56,17 @@ class AgentWebHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(self.page)))
         self.end_headers()
         self.wfile.write(self.page)
+
+    def _branches(self) -> dict[str, Any]:
+        """Return one project's branch names, syncing remote refs first when needed."""
+        source = type(self).branch_source
+        if source is None:
+            return {"branches": [], "error": "branch source unavailable"}
+        try:
+            return {"branches": list(source.refresh_project_branches(self._query_value("path"), False))}
+        except Exception as error:
+            # 读分支失败时页面仍要能打开，把原因交给前端提示。
+            return {"branches": [], "error": str(error)}
 
     def _enriched_config(self) -> dict[str, Any]:
         """Refresh platform metadata for saved projects before displaying the form."""
@@ -157,6 +173,9 @@ class AgentWebHandler(BaseHTTPRequestHandler):
         if self.path == "/api/select-folder":
             self._write_json(self._select_folder())
             return
+        if self.path == "/api/sync-branches":
+            self._write_json(self._sync_branches())
+            return
         if self.path != "/api/config":
             self._write_json({"ok": False, "error": "not found"}, 404)
             return
@@ -180,9 +199,25 @@ class AgentWebHandler(BaseHTTPRequestHandler):
                 self.config.save_project(project)
             self.config.data["projects"] = projects
             self.config.write()
+            # 默认分支可能刚改成远端新建的分支：清掉缓存，下一次心跳就会同步并上报。
+            source = type(self).branch_source
+            if source is not None:
+                source.invalidate_branch_cache([project.get("path", "") for project in projects])
             self._write_json({"ok": True})
         except (ValueError, TypeError, json.JSONDecodeError) as error:
             self._write_json({"ok": False, "error": str(error)}, 400)
+
+    def _sync_branches(self) -> dict[str, Any]:
+        """Fetch remote refs immediately for one project and return the refreshed branch list."""
+        source = type(self).branch_source
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            if source is None:
+                raise ValueError("branch source unavailable")
+            return {"branches": list(source.refresh_project_branches(str(payload.get("path", "")), True))}
+        except (ValueError, TypeError, json.JSONDecodeError, OSError) as error:
+            return {"branches": [], "error": str(error)}
 
     def _select_folder(self) -> dict[str, Any]:
         """Open the native desktop folder dialog and inspect the chosen Unity project."""
@@ -211,10 +246,12 @@ class AgentWebHandler(BaseHTTPRequestHandler):
         return {"ok": True, "project": draft}
 
 
-def start_config_server(config: AgentConfig, host: str, port: int, page_path: Path) -> ThreadingHTTPServer:
+def start_config_server(config: AgentConfig, host: str, port: int, page_path: Path, branch_source: Any = None) -> ThreadingHTTPServer:
     """Start the local configuration server in a daemon thread."""
     AgentWebHandler.config = config
     AgentWebHandler.page = page_path.read_bytes()
+    # The Agent service owns branch syncing so the page and the heartbeat share one cache.
+    AgentWebHandler.branch_source = branch_source
     server = ThreadingHTTPServer((host, port), AgentWebHandler)
     # A daemon thread lets the Agent process exit normally with the WebSocket loop.
     import threading

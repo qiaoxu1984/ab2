@@ -141,8 +141,10 @@ async function loadAgents() {
     const cards = channelCards.map(({ project, channel, index }) => {
       const key = ('p_' + agent.id + '_' + project.id + '_' + (channel.name || channel.switch_to || index)).replace(/[^A-Za-z0-9_-]/g, '_');
       const channelName = channel.name || channel.switch_to;
-      const branches = (project.channel_branches || {})[channelName] || [];
+      const reported = (project.channel_branches || {})[channelName] || [];
       const usesDefaultBranch = channel.branch_filter === 'default';
+      // 默认分支可能只在远端新建：本机还没同步到该分支时也用配置值渲染，避免卡片显示“暂无符合条件的分支”。
+      const branches = usesDefaultBranch && project.default_branch && !reported.includes(project.default_branch) ? [project.default_branch] : reported;
       // The Agent sorts branches newest first, so a rebuilt card preselects the newest version.
       const selected = usesDefaultBranch ? (project.default_branch || branches[0] || '') : (branches[0] || '');
       const buildType = getBuildType(channel);

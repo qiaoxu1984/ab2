@@ -19,7 +19,7 @@ from websockets.asyncio.client import connect
 
 from agent.config import AgentConfig
 from agent.executor import BuildExecutor
-from agent.git import run_git
+from agent.git import fetch_branch, fetch_remotes, list_branches, remote_branch_commit
 from agent.notify import build_feishu_text, send_feishu_text
 from agent.web import start_config_server
 
@@ -27,6 +27,10 @@ from agent.web import start_config_server
 HEARTBEAT_INTERVAL_SECONDS = 5
 # 分支列表缓存时长（秒）；心跳高频轮询时复用缓存，避免反复拉起 git 子进程。
 BRANCH_CACHE_SECONDS = 30
+# 远端分支同步间隔（秒）：后台配置的默认分支可能只在远端新建，必须定期 fetch 才能在本机看到。
+REMOTE_SYNC_SECONDS = 300
+# 分支列表触发的远端同步超时（秒）：只是刷新引用，不能像打包同步那样等太久。
+REMOTE_SYNC_TIMEOUT_SECONDS = 60
 # 事件发送失败后的重试间隔（秒），连接恢复前事件一直排队重发，保证终态不丢。
 EVENT_RETRY_SECONDS = 2
 
@@ -60,9 +64,13 @@ class AgentService:
         # 分支列表缓存：key 为工程路径，value 为（缓存时间, 分支列表），降低心跳的 git 开销。
         self.branch_cache: dict[str, tuple[float, list[str]]] = {}
         self.branch_cache_lock = threading.Lock()
+        # 每个工程最近一次远端同步的时间，避免心跳和配置保存反复访问远端。
+        self.remote_sync_times: dict[str, float] = {}
+        # 正在后台同步的工程路径，避免心跳把同一个 fetch 发起多次。
+        self.remote_sync_pending: set[str] = set()
         self.executor = BuildExecutor(lambda event: None)
         self.task_cancellations: dict[str, threading.Event] = {}
-        self.web_server = start_config_server(self.config, web_host, web_port, Path(__file__).with_name("config.html"))
+        self.web_server = start_config_server(self.config, web_host, web_port, Path(__file__).with_name("config.html"), branch_source=self)
         # Manager 通过现有 WebSocket 转发配置页请求，Agent 只访问自己的回环地址。
         bound_host, bound_port = self.web_server.server_address[:2]
         if bound_host in ("", "0.0.0.0", "::"):
@@ -83,22 +91,98 @@ class AgentService:
             projects.append(item)
         return {"id": local_ip, "name": self.config.data["name"], "ip": local_ip, "platform": platform.system(), "hostname": socket.gethostname(), "version": "0.1.0", "capabilities": ["config_proxy"], "projects": projects}
 
-    def _branches(self, project: dict[str, Any]) -> list[str]:
+    def _branches(self, project: dict[str, Any], wait: bool = False) -> list[str]:
         """Return the local and remote branch names reported for one project.
 
         分支列表只用于界面选择，心跳每几秒就会调用一次；短时间内的结果直接走缓存，
         避免频繁拉起 git 子进程在打包重负载时拖慢事件循环。
+        后台配置的默认分支可能只在远端新建：本地引用里没有它时触发一次远端同步，
+        否则界面会一直显示"暂无符合条件的分支"，必须人工 fetch 才能看到。
+        心跳路径（wait=False）只在后台线程同步，绝不阻塞；打包路径（wait=True）先同步再返回。
         """
         project_path = project["path"]
         with self.branch_cache_lock:
             cached = self.branch_cache.get(project_path)
-        if cached and time.time() - cached[0] < BRANCH_CACHE_SECONDS:
-            return list(cached[1])
-        code, output = run_git(project_path, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes")
-        branches = sorted({line.removeprefix("origin/") for line in output.splitlines() if code == 0 and line.strip()})
+        branches = list(cached[1]) if cached and time.time() - cached[0] < BRANCH_CACHE_SECONDS else self._read_branches(project_path)
+        default_branch = str(project.get("default_branch") or "").strip()
+        if default_branch and default_branch not in branches:
+            if wait:
+                branches = self.sync_remote_branches(project)
+            else:
+                self.schedule_remote_sync(project)
+        return branches
+
+    def _read_branches(self, project_path: str) -> list[str]:
+        """Read the locally known branches and cache the result."""
+        branches = list_branches(project_path)
         with self.branch_cache_lock:
             self.branch_cache[project_path] = (time.time(), branches)
         return list(branches)
+
+    def schedule_remote_sync(self, project: dict[str, Any]) -> None:
+        """Sync one project's remote refs in a daemon thread, ignoring duplicate requests.
+
+        心跳线程不能等在 fetch 上，所以这里只负责发起；同步完成后缓存被刷新，
+        下一个心跳就能上报新分支。
+        """
+        project_path = project["path"]
+        with self.branch_cache_lock:
+            # 同步间隔没到就不重复起线程；配置保存会清掉时间戳，从而立刻允许下一次同步。
+            if project_path in self.remote_sync_pending or time.time() - self.remote_sync_times.get(project_path, 0.0) < REMOTE_SYNC_SECONDS:
+                return
+            self.remote_sync_pending.add(project_path)
+
+        def worker() -> None:
+            """Fetch remote refs and always clear the pending marker."""
+            try:
+                self.sync_remote_branches(project)
+            except Exception as error:
+                print(f"remote branch sync failed for {project_path}: {error}")
+            finally:
+                with self.branch_cache_lock:
+                    self.remote_sync_pending.discard(project_path)
+
+        threading.Thread(target=worker, name="ab2-remote-branch-sync", daemon=True).start()
+
+    def sync_remote_branches(self, project: dict[str, Any], force: bool = False) -> list[str]:
+        """Fetch remote refs once so branches created on the server become visible locally.
+
+        远端同步受间隔限制，心跳不会因为一次网络请求而反复拉起 git；
+        配置页的"同步远端分支"按钮传 force=True 立即同步。
+        单分支克隆时 fetch --all 只带回被跟踪的分支，所以对配置的默认分支再补一次定向 fetch。
+        """
+        project_path = project["path"]
+        with self.branch_cache_lock:
+            if not force and time.time() - self.remote_sync_times.get(project_path, 0.0) < REMOTE_SYNC_SECONDS:
+                cached = self.branch_cache.get(project_path)
+                if cached:
+                    return list(cached[1])
+            self.remote_sync_times[project_path] = time.time()
+        code, output = fetch_remotes(project_path, timeout=REMOTE_SYNC_TIMEOUT_SECONDS)
+        if code:
+            # 网络或权限失败时保留本地已知分支，界面仍可用。
+            print(f"remote branch sync failed for {project_path}: {output}")
+        default_branch = str(project.get("default_branch") or "").strip()
+        if default_branch and not remote_branch_commit(project_path, default_branch):
+            code, output = fetch_branch(project_path, default_branch, timeout=REMOTE_SYNC_TIMEOUT_SECONDS)
+            if code:
+                print(f"branch sync failed for {project_path} ({default_branch}): {output}")
+        return self._read_branches(project_path)
+
+    def refresh_project_branches(self, project_path: str, force: bool = False) -> list[str]:
+        """Sync and list one configured project's branches by its local path."""
+        project = next((item for item in self.config.data.get("projects", []) if item.get("path") == project_path), None)
+        return self.sync_remote_branches(project, force) if project else []
+
+    def invalidate_branch_cache(self, project_paths: list[str]) -> None:
+        """Drop cached branch lists after the project configuration changed.
+
+        配置刚改过时同时清掉同步时间，让下一次读取立即同步远端，不再等同步间隔。
+        """
+        with self.branch_cache_lock:
+            for project_path in project_paths:
+                self.branch_cache.pop(project_path, None)
+                self.remote_sync_times.pop(project_path, None)
 
     def _local_ip(self) -> str:
         """Resolve the LAN address used as the stable Agent identity."""
@@ -159,6 +243,8 @@ class AgentService:
         """Reconnect forever while the local scheduler keeps running without Manager."""
         # The scheduler owns Agent-side daily builds, so it must not live inside the connection loop.
         scheduler = asyncio.create_task(self._schedule_loop())
+        # 远端引用同步独立成后台任务：新分支不必等下一次打包就会出现在分支列表里。
+        remote_sync = asyncio.create_task(self._remote_sync_loop())
         try:
             while True:
                 try:
@@ -180,6 +266,18 @@ class AgentService:
                     self.connected = False
         finally:
             scheduler.cancel()
+            remote_sync.cancel()
+
+    async def _remote_sync_loop(self) -> None:
+        """Keep every project's remote-tracking refs fresh without blocking the connection loop."""
+        while True:
+            for project in list(self.config.data.get("projects", [])):
+                try:
+                    # git 访问远端要放到线程里，避免打包重负载时阻塞事件循环漏回 keepalive。
+                    await asyncio.to_thread(self.sync_remote_branches, project)
+                except Exception as error:
+                    print(f"remote branch sync failed for {project.get('id', '')}: {error}")
+            await asyncio.sleep(REMOTE_SYNC_SECONDS)
 
     def _due_schedules(self, now: datetime) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         """Return every project whose daily schedule fires at this minute."""
@@ -207,9 +305,11 @@ class AgentService:
 
     async def _run_scheduled(self, project: dict[str, Any], channel: dict[str, Any]) -> None:
         """Run one Agent-triggered daily build and stream it to Manager when connected."""
-        options = self._filter_branches(self._branches(project), channel.get("branch_filter", "all_dev"), project.get("default_branch", ""))
+        # 定时打包不能因为分支还没同步到本地而被跳过：阻塞等一次远端同步，但必须放到线程里执行。
+        branches = await asyncio.to_thread(self._branches, project, True)
+        options = self._filter_branches(branches, channel.get("branch_filter", "all_dev"), project.get("default_branch", ""))
         if not options:
-            print(f"schedule skipped {project['id']}: no branch matches the channel filter")
+            print(f"schedule skipped {project['id']}: no branch matches the channel filter ({channel.get('branch_filter', 'all_dev')}, default={project.get('default_branch', '')})")
             return
         task = {"task_id": uuid.uuid4().hex[:12], "project_id": project["id"], "channel": channel.get("name", ""), "branch": options[0]}
         # Hold the payload until the build ends so the connection loop can retry registration.
