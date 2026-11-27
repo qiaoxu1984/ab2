@@ -117,8 +117,8 @@ def sync_branch(project_path: str, branch: str, on_output: Callable[[str], None]
 def mainline_branch(branch: str) -> str:
     """Return the parent branch of a suffixed branch name, or an empty string.
 
-    只去掉最后一级后缀：`dev/11-1-26_4200_鸿蒙` 的父分支是 `dev/11-1-26_4200`，
-    这样多级后缀可以逐级合并，而不是一步跳回日期主线。
+    只去掉最后一级后缀：`dev/11-1-26_4200_鸿蒙` 的父分支是 `dev/11-1-26_4200`。
+    多级后缀的完整同步链由 mainline_chain 逐级展开。
     """
     name = branch.strip()
     match = MAINLINE_PATTERN.fullmatch(name)
@@ -131,13 +131,35 @@ def mainline_branch(branch: str) -> str:
     return match.group("base") + suffix[:cut] if cut > 0 else match.group("base")
 
 
+def mainline_chain(branch: str) -> list[str]:
+    """Return every ancestor branch to merge into a suffixed branch, mainline first.
+
+    多级后缀要逐级向上同步：`dev/11-4-26_4200_鸿蒙` 先合并日期主线 `dev/11-4-26`，
+    再合并父分支 `dev/11-4-26_4200`。父分支排在最后，最后一次合并提交即本次打包版本。
+    纯主线分支没有上级，返回空列表。
+    """
+    chain: list[str] = []
+    parent = mainline_branch(branch)
+    # mainline_branch 每次只去掉一级后缀，循环到日期主线为止。
+    while parent:
+        chain.append(parent)
+        parent = mainline_branch(parent)
+    chain.reverse()
+    return chain
+
+
 def merge_mainline(project_path: str, mainline: str, on_output: Callable[[str], None] | None = None) -> str:
-    """Merge the fetched origin mainline into the current branch and commit the result.
+    """Merge the latest origin mainline into the current branch and commit the result.
 
     Returns the merge commit SHA so the task record can show the synced revision.
     """
     if not mainline or mainline.startswith("-"):
         raise ValueError("invalid mainline branch")
+    # 单分支克隆或还没同步过的分支，本地 origin 引用可能缺失或过期，先定向 fetch 再判断。
+    code, fetch_output = fetch_branch(project_path, mainline)
+    if on_output:
+        for line in fetch_output.splitlines():
+            on_output(line)
     code, _ = run_git(project_path, "rev-parse", "--verify", f"refs/remotes/origin/{mainline}")
     if code:
         # A missing mainline is a caller-side skip instead of a build failure.
