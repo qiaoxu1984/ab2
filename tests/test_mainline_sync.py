@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agent.executor import BuildExecutor
 from agent.git import mainline_branch, mainline_chain, merge_mainline, sync_branch
@@ -174,6 +175,64 @@ class MainlineChainSyncTests(unittest.TestCase):
             merge_mainline(str(self.work), MAINLINE)
         self.assertEqual("", run(["status", "--porcelain"], str(self.work)))
         self.assertEqual(sha, run(["rev-parse", "HEAD"], str(self.work)))
+
+
+class RunMainlineSyncWiringTests(unittest.TestCase):
+    """覆盖 run() 打开 sync_mainline 时把当前版本交给逐级合并（防漏参回归）。"""
+
+    def setUp(self) -> None:
+        """准备一个最小工程目录和事件收集器。"""
+        self.temp = tempfile.TemporaryDirectory()
+        self.project_path = Path(self.temp.name) / "project"
+        self.project_path.mkdir()
+        (self.project_path / "Unity.exe").write_text("", encoding="utf-8")
+        self.events: list[dict] = []
+        self.executor = BuildExecutor(self.events.append)
+
+    def tearDown(self) -> None:
+        """清理临时工程目录。"""
+        self.temp.cleanup()
+
+    def _run(self, branch: str, sync_mainline: bool) -> list[str]:
+        """跑一遍构建流水线，只记录逐级合并真正请求的上级分支。"""
+        merged: list[str] = []
+        project = {"id": "p1", "path": str(self.project_path), "unity_path": str(self.project_path / "Unity.exe"), "default_branch": "main"}
+        channel = {"switch_to": "openharmony_release", "build_method": "HLS_Editor.ExportEditor.BuildFromAB2", "branch_filter": "all_dev", "sync_mainline": sync_mainline}
+        task = {"task_id": "t1", "branch": branch, "project_id": "p1", "channel": "openharmony_release"}
+
+        def fake_merge(path: str, mainline: str, log=None) -> str:
+            """记录被同步的上级分支，并返回一个可辨识的合并版本。"""
+            merged.append(mainline)
+            return f"merged-{mainline}"
+
+        with patch("agent.executor.close_unity_for_project", return_value=[]), \
+             patch("agent.executor.sync_branch", return_value="abc123"), \
+             patch("agent.executor.merge_mainline", side_effect=fake_merge), \
+             patch.object(self.executor, "_clear_build_caches"), \
+             patch.object(self.executor, "_prepare_diff_output"), \
+             patch.object(self.executor, "_wait_before_next_stage"), \
+             patch.object(self.executor, "_invoke_unity"), \
+             patch.object(self.executor, "_submit_release_ticket"), \
+             patch.object(self.executor, "_start_failure_analysis"):
+            self.executor.run(task, project, channel)
+        return merged
+
+    def test_run_passes_current_sha_and_merges_every_ancestor(self) -> None:
+        """run() 必须传入当前版本号，并按主线→父分支的顺序合并。"""
+        self.assertEqual([MAINLINE, PARENT], self._run(TARGET, True))
+        self.assertFalse(any(event.get("status") == "failed" for event in self.events))
+        # 合并结果要继续作为本次打包版本上报（running 状态事件不带 status 字段）。
+        reported = [event.get("message") for event in self.events if event.get("kind") == "status" and not event.get("status")]
+        self.assertIn(f"merged merged-{PARENT}", reported)
+
+    def test_run_skips_merge_when_switch_is_off(self) -> None:
+        """未开启 sync_mainline 时不触发合并。"""
+        self.assertEqual([], self._run(TARGET, False))
+
+    def test_plain_mainline_branch_needs_no_merge(self) -> None:
+        """纯主线分支开启开关也只是原样返回版本号。"""
+        self.assertEqual([], self._run(MAINLINE, True))
+        self.assertFalse(any(event.get("status") == "failed" for event in self.events))
 
 
 if __name__ == "__main__":

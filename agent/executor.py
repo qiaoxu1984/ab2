@@ -153,7 +153,7 @@ class BuildExecutor:
             self._event(task_id, "status", sequence, stage="git", commit_sha=sha, message=f"checked out {sha}")
             # Optionally sync the updated ancestor branches (date mainline + parent) before packing.
             if channel.get("sync_mainline"):
-                synced_sha = self._merge_mainline(task_id, project, task, sequence)
+                synced_sha = self._merge_mainline(task_id, project, task, sequence, sha)
                 if synced_sha != sha:
                     sha = synced_sha
                     self._event(task_id, "status", sequence, stage="git", commit_sha=sha, message=f"merged {sha}")
