@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
 from manager.db import Database
-from shared.models import BuildRequest
+from shared.models import RELEASE_SUBMITTERS, BuildRequest
 from shared.protocol import message
 from shared.report import build_ai_report
 
@@ -106,9 +106,11 @@ class ConfigRequest(BaseModel):
 
 
 class ReleaseUnlock(BaseModel):
-    """Carry the release build password sent by the dashboard."""
+    """Carry the release build password and the chosen packaging user from the dashboard."""
 
     password: str
+    # 打包用户名由 Release 弹窗选择，服务端只接受约定名单里的账号。
+    submitter: str = ""
 
 
 class ManagerState:
@@ -122,12 +124,17 @@ class ManagerState:
         self.connections: dict[str, AgentConnection] = {}
         self.lock = asyncio.Lock()
         # Keep release unlock tokens in memory; they expire with the Manager process.
-        self.release_tokens: dict[str, float] = {}
+        # Each token also remembers the packaging user chosen in the unlock dialog.
+        self.release_tokens: dict[str, dict[str, Any]] = {}
 
     def valid_release_token(self, token: str) -> bool:
         """Accept a release token issued within the last 12 hours."""
         issued = self.release_tokens.get(token or "")
-        return bool(issued and time.time() - issued < 12 * 3600)
+        return bool(issued and time.time() - float(issued.get("issued_at", 0)) < 12 * 3600)
+
+    def release_submitter(self, token: str) -> str:
+        """Return the packaging user bound to a release token, if it is still valid."""
+        return str(self.release_tokens.get(token or "", {}).get("submitter", ""))
 
     def find_channel(self, agent_id: str, project_id: str, channel_name: str) -> dict[str, Any]:
         """Locate one configured channel from the live Agent snapshot."""
@@ -255,14 +262,24 @@ async def update_project(agent_id: str, request: ConfigRequest) -> dict[str, boo
     return {"ok": True}
 
 
+@app.get("/api/release/submitters")
+async def release_submitters() -> dict[str, list[str]]:
+    """Return the fixed list of users allowed to start a release build."""
+    return {"submitters": list(RELEASE_SUBMITTERS)}
+
+
 @app.post("/api/release/unlock")
 async def unlock_release(request: ReleaseUnlock) -> dict[str, str]:
-    """Validate the release password and issue a short-lived build token."""
+    """Validate the release password and chosen user, then issue a short-lived build token."""
     expected = os.getenv("AB2_RELEASE_PASSWORD", "123456")
     if not secrets.compare_digest(request.password, expected):
         raise HTTPException(status_code=403, detail="release password is incorrect")
+    # 工单用户名不再读取 Agent 后台配置，必须来自这份固定名单。
+    submitter = str(request.submitter or "").strip()
+    if submitter not in RELEASE_SUBMITTERS:
+        raise HTTPException(status_code=400, detail="release submitter is not allowed")
     token = secrets.token_hex(16)
-    state.release_tokens[token] = time.time()
+    state.release_tokens[token] = {"issued_at": time.time(), "submitter": submitter}
     return {"token": token}
 
 
@@ -278,10 +295,14 @@ async def create_task(request: BuildRequest) -> dict[str, str]:
         raise HTTPException(status_code=400, detail="project has no configured channel")
     # Release channels require the token issued by the release password prompt.
     channel = state.find_channel(request.agent_id, request.project_id, payload["channel"])
-    if str(channel.get("switch_to", "")).endswith("_release") and not state.valid_release_token(request.release_token):
+    is_release = str(channel.get("switch_to", "")).endswith("_release")
+    if is_release and not state.valid_release_token(request.release_token):
         raise HTTPException(status_code=403, detail="release password is required or expired")
     # The token must never reach the Agent or the task database.
     payload.pop("release_token", None)
+    if is_release:
+        # 工单提单人使用切到 Release 时选择的账号，随任务下发给 Agent。
+        payload["ticket_submitter"] = state.release_submitter(request.release_token)
     try:
         task_id = state.db.create_task(payload)
     except ValueError as error:

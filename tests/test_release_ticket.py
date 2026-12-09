@@ -77,30 +77,38 @@ class ReleaseTicketSwitchTests(unittest.TestCase):
         submit.assert_not_called()
         self.assertTrue(any("跳过" in str(event.get("message", "")) for event in self.events))
 
-    def test_switch_on_passes_project_submitter(self) -> None:
-        """开关打开时使用日志中的包名和项目配置的提单人建单。"""
+    def test_switch_on_uses_chosen_submitter(self) -> None:
+        """开关打开时使用日志中的包名，以及 Release 弹窗里选择的提单人。"""
         self.project["auto_ticket"] = True
+        # 后台配置里的旧提单人不能再影响工单。
         self.project["ticket_submitter"] = "alice"
         with patch("agent.executor.submit_ticket", return_value=(True, "ok")) as submit:
-            self.executor._submit_release_ticket("t2", self.project, self.channel, [0])
-        submit.assert_called_once_with("game_1.0.zip", "alice")
+            self.executor._submit_release_ticket("t2", self.project, self.channel, [0], "xueyoupeng")
+        submit.assert_called_once_with("game_1.0.zip", "xueyoupeng")
 
     def test_missing_switch_defaults_to_on(self) -> None:
         """旧配置没有该字段时保持原有行为：正式渠道自动建单。"""
         with patch("agent.executor.submit_ticket", return_value=(True, "ok")) as submit:
-            self.executor._submit_release_ticket("t3", self.project, self.channel, [0])
-        submit.assert_called_once()
+            self.executor._submit_release_ticket("t3", self.project, self.channel, [0], "chenlei")
+        submit.assert_called_once_with("game_1.0.zip", "chenlei")
+
+    def test_missing_submitter_falls_back_to_system_user(self) -> None:
+        """没有选择提单人时（例如定时打包）回退到当前系统用户名。"""
+        with patch("agent.executor.current_submitter", return_value="sysuser"), \
+             patch("agent.executor.submit_ticket", return_value=(True, "ok")) as submit:
+            self.executor._submit_release_ticket("t4", self.project, self.channel, [0])
+        submit.assert_called_once_with("game_1.0.zip", "sysuser")
 
     def test_dev_channel_still_skips_ticket(self) -> None:
         """开发渠道即使开关打开也不建单。"""
         self.project["auto_ticket"] = True
         with patch("agent.executor.submit_ticket") as submit:
-            self.executor._submit_release_ticket("t4", self.project, {"switch_to": "android_dev"}, [0])
+            self.executor._submit_release_ticket("t5", self.project, {"switch_to": "android_dev"}, [0], "qiaoxu")
         submit.assert_not_called()
 
 
 class ProjectTicketConfigTests(unittest.TestCase):
-    """覆盖 Agent 配置保存时对开关和提单人的校验。"""
+    """覆盖 Agent 配置保存时对自动建单开关的校验，以及旧提单人字段的清理。"""
 
     def setUp(self) -> None:
         """每个用例使用独立的临时配置文件。"""
@@ -112,22 +120,27 @@ class ProjectTicketConfigTests(unittest.TestCase):
         """清理临时目录。"""
         shutil.rmtree(self.temp, ignore_errors=True)
 
-    def test_switch_and_submitter_are_saved(self) -> None:
-        """合法的布尔开关和提单人字符串会写入配置文件。"""
-        self.config.save_project({**self.base, "auto_ticket": False, "ticket_submitter": "alice"})
+    def test_switch_is_saved(self) -> None:
+        """合法的布尔开关会写入配置文件。"""
+        self.config.save_project({**self.base, "auto_ticket": False})
         saved = json.loads(Path(self.config.path).read_text(encoding="utf-8"))["projects"][0]
         self.assertFalse(saved["auto_ticket"])
-        self.assertEqual("alice", saved["ticket_submitter"])
 
     def test_non_boolean_switch_is_rejected(self) -> None:
         """开关必须是真正的布尔值，避免 "false" 字符串被当成真值。"""
         with self.assertRaises(ValueError):
             self.config.save_project({**self.base, "auto_ticket": "false"})
 
-    def test_non_string_submitter_is_rejected(self) -> None:
-        """提单人必须是字符串。"""
-        with self.assertRaises(ValueError):
-            self.config.save_project({**self.base, "ticket_submitter": 123})
+    def test_legacy_submitter_is_dropped_on_load(self) -> None:
+        """启动时清掉后台配置里的旧提单人，不再让它参与工单。"""
+        self.config.write()
+        stored = json.loads(Path(self.config.path).read_text(encoding="utf-8"))
+        stored["projects"] = [{**self.base, "auto_ticket": True, "ticket_submitter": "alice"}]
+        Path(self.config.path).write_text(json.dumps(stored), encoding="utf-8")
+        reloaded = AgentConfig(str(self.config.path))
+        saved = json.loads(Path(self.config.path).read_text(encoding="utf-8"))["projects"][0]
+        self.assertNotIn("ticket_submitter", saved)
+        self.assertNotIn("ticket_submitter", reloaded.data["projects"][0])
 
 
 if __name__ == "__main__":

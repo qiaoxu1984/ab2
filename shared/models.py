@@ -3,6 +3,9 @@
 from enum import Enum
 from pydantic import BaseModel, Field
 
+# 需求约定：正式包只能由这五个固定账号发起，提单用户名随正式包口令一起选择。
+RELEASE_SUBMITTERS = ("qiaoxu", "xueyoupeng", "dengyapeng", "chenjiaoling", "chenlei")
+
 
 class TaskStatus(str, Enum):
     """Define the lifecycle states persisted for a build task."""
@@ -40,8 +43,6 @@ class ProjectConfig(BaseModel):
     default_branch: str = "main"
     # Create the release O&M ticket automatically after successful release builds.
     auto_ticket: bool = True
-    # Ticket submitter name; empty falls back to the current system user.
-    ticket_submitter: str = ""
     channels: list[ChannelConfig] = Field(default_factory=list)
 
 

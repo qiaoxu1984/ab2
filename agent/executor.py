@@ -177,7 +177,7 @@ class BuildExecutor:
             self._event(task_id, "log", sequence, stage="ab", message=f"generated Bundles/Diff/{manifest_name}")
             self._event(task_id, "status", sequence, status="success", stage="ab", commit_sha=sha, message="build complete")
             # 正式渠道构建成功且项目开关打开时自动提交发布工单（同步执行，失败只记日志）。
-            self._submit_release_ticket(task_id, task_project, channel, sequence)
+            self._submit_release_ticket(task_id, task_project, channel, sequence, str(task.get("ticket_submitter") or ""))
             # Always start the AI analysis after the AB stage, including successful builds.
             self._start_failure_analysis(task_id, task_project, task, sequence, status="success")
         except Exception as error:
@@ -519,11 +519,13 @@ class BuildExecutor:
         all_texts = [text for texts in text_by_message.values() for text in texts]
         return all_texts[-1:], event_count, text_count
 
-    def _submit_release_ticket(self, task_id: str, project: dict[str, Any], channel: dict[str, Any], sequence: list[int]) -> None:
+    def _submit_release_ticket(self, task_id: str, project: dict[str, Any], channel: dict[str, Any], sequence: list[int], submitter: str = "") -> None:
         """Create the release ticket synchronously after a successful build.
 
-        The ticket is an optional follow-up action: every failure is reported as a
-        log event and must never change the already finished build result.
+        The submitter is the packaging user chosen in the Release dialog and carried
+        by the task; an empty value (for example a scheduled build) falls back to the
+        current system user. The ticket is an optional follow-up action: every failure
+        is reported as a log event and must never change the finished build result.
         """
         try:
             # 仅正式渠道建单；开发渠道直接跳过。
@@ -538,8 +540,8 @@ class BuildExecutor:
             if not zip_name:
                 self._event(task_id, "log", sequence, stage="ticket", message="构建日志中未找到资源包名，已跳过自动建单")
                 return
-            # 提单人优先使用项目配置，未配置时使用当前系统用户名。
-            submitter = str(project.get("ticket_submitter") or "").strip() or current_submitter()
+            # 提单人使用切到 Release 时选择的账号，不再读取 Agent 的后台配置。
+            submitter = str(submitter or "").strip() or current_submitter()
             self._event(task_id, "log", sequence, stage="ticket", message=f"开始提交工单: {TICKET_MODULE} {zip_name}（提单人 {submitter}）")
             ok, summary = submit_ticket(zip_name, submitter)
             if ok:

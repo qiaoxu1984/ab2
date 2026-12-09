@@ -19,7 +19,11 @@ class AgentConfig:
         if self.path.is_file():
             self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
             # Rewrite folder-name ids to full paths so same-named project folders cannot collide.
-            if self._migrate_project_ids():
+            changed = self._migrate_project_ids()
+            # 提单人改为 Release 弹窗选择后，清掉后台配置里的旧值。
+            if self._migrate_ticket_submitter():
+                changed = True
+            if changed:
                 self.write()
 
     @staticmethod
@@ -53,6 +57,19 @@ class AgentConfig:
             used.add(new_id)
             if project.get("id") != new_id:
                 project["id"] = new_id
+                changed = True
+        return changed
+
+    def _migrate_ticket_submitter(self) -> bool:
+        """Drop the legacy per-project ticket submitter.
+
+        正式包提单人改为切到 Release 时选择的账号，后台配置里的旧值不能再影响工单，
+        启动时统一删除，避免配置页和配置文件继续保留失效字段。
+        """
+        changed = False
+        for project in self.data.get("projects", []):
+            if "ticket_submitter" in project:
+                project.pop("ticket_submitter")
                 changed = True
         return changed
 
@@ -93,11 +110,9 @@ class AgentConfig:
                 raise ValueError("channel notify_feishu must be a boolean")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", channel.get("build_method", "")):
                 raise ValueError("invalid Unity build method")
-        # Optional release-ticket settings: switch on/off plus an optional submitter name.
+        # Optional release-ticket settings: switch on/off only.
         if "auto_ticket" in project and not isinstance(project["auto_ticket"], bool):
             raise ValueError("project auto_ticket must be a boolean")
-        if "ticket_submitter" in project and not isinstance(project["ticket_submitter"], str):
-            raise ValueError("project ticket_submitter must be a string")
         # Optional daily schedule: a boolean switch plus a local HH:MM trigger time.
         schedule = project.get("schedule") or {}
         if schedule:

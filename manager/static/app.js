@@ -12,6 +12,13 @@ const FIRST_MACHINE_NAME = '公共打包机';
 const FIRST_PROJECT_NAME = '【测试】【安卓】';
 // Hold the release unlock token for this page session only.
 let releaseToken = '';
+// Remember which packaging user this page unlocked release builds with.
+let releaseSubmitter = '';
+// Fixed fallback list; the Manager owns the real allowed names.
+let releaseSubmitters = ['qiaoxu', 'xueyoupeng', 'dengyapeng', 'chenjiaoling', 'chenlei'];
+// Keep one dialog promise so a double click cannot open two prompts at once.
+let releaseUnlockPromise = null;
+let releaseUnlockResolve = null;
 
 function esc(value) {
   /* Escape server values before inserting them into the dashboard. */
@@ -98,27 +105,108 @@ function setVersionFilter(version) {
   applyFilters();
 }
 
-async function setBuildType(buildType) {
-  /* Switch between development and release channels without reloading the page. */
-  const wanted = buildType === 'release' ? 'release' : 'dev';
-  // Release channels stay locked until the Manager verifies the release password.
-  if (wanted === 'release' && !releaseToken) {
-    const password = window.prompt('请输入正式包口令');
-    if (!password) return;
-    const unlock = await fetch('/api/release/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
-    // A missing endpoint means the Manager process predates the release gate.
-    if (unlock.status === 404) { window.alert('Manager 未加载口令接口，请重启 Manager 后重试'); return; }
-    if (!unlock.ok) { window.alert('口令错误，无法切换到 Release'); return; }
-    releaseToken = (await unlock.json()).token || '';
-    if (!releaseToken) { window.alert('口令校验失败，无法切换到 Release'); return; }
+async function loadReleaseSubmitters() {
+  /* Refresh the allowed packaging users from the Manager. */
+  try {
+    const data = await fetch('/api/release/submitters').then(response => response.json());
+    if (Array.isArray(data.submitters) && data.submitters.length) releaseSubmitters = data.submitters;
+  } catch (error) {
+    // Keep the built-in list when an older Manager does not expose the endpoint.
   }
-  activeBuildType = wanted;
+}
+
+function askReleaseUnlock() {
+  /* Show the password + packaging-user dialog and resolve with the chosen values. */
+  if (releaseUnlockPromise) return releaseUnlockPromise;
+  const select = document.querySelector('#releaseSubmitter');
+  const password = document.querySelector('#releasePassword');
+  const error = document.querySelector('#releaseError');
+  if (!select || !password || !error) return Promise.resolve(null);
+  const options = releaseSubmitters.map(name => `<option value="${esc(name)}">${esc(name)}</option>`).join('');
+  // A shared build machine keeps the last choice preselected but can always switch;
+  // 第一次打开时不给默认值，必须显式选择，避免工单记到别人名下。
+  const known = releaseSubmitters.includes(releaseSubmitter);
+  select.innerHTML = known ? options : `<option value="">请选择打包用户名</option>${options}`;
+  if (known) select.value = releaseSubmitter;
+  password.value = '';
+  error.textContent = '';
+  document.querySelector('#releaseModal').hidden = false;
+  password.focus();
+  releaseUnlockPromise = new Promise(resolve => { releaseUnlockResolve = resolve; });
+  return releaseUnlockPromise;
+}
+
+function finishReleaseUnlock(result) {
+  /* Close the dialog and hand the chosen values back to the caller. */
+  const modal = document.querySelector('#releaseModal');
+  if (modal) modal.hidden = true;
+  const resolve = releaseUnlockResolve;
+  releaseUnlockResolve = null;
+  releaseUnlockPromise = null;
+  if (resolve) resolve(result);
+}
+
+function submitReleaseUnlock(event) {
+  /* Validate inline so a missing user name or password never closes the dialog. */
+  event.preventDefault();
+  const password = document.querySelector('#releasePassword').value;
+  const submitter = document.querySelector('#releaseSubmitter').value;
+  const error = document.querySelector('#releaseError');
+  if (!submitter) { error.textContent = '请选择打包用户名'; return false; }
+  if (!password) { error.textContent = '请输入正式包口令'; return false; }
+  finishReleaseUnlock({ password, submitter });
+  return false;
+}
+
+function cancelReleaseUnlock() {
+  /* Keep the release tab locked when the dialog is dismissed. */
+  finishReleaseUnlock(null);
+}
+
+function showReleaseUser() {
+  /* Show which packaging user the current release token reports on the next ticket. */
+  const badge = document.querySelector('#releaseUser');
+  const name = document.querySelector('#releaseUserName');
+  if (!badge || !name) return;
+  name.textContent = releaseSubmitter;
+  badge.hidden = activeBuildType !== 'release' || !releaseToken || !releaseSubmitter;
+}
+
+async function changeReleaseUser() {
+  /* Re-open the dialog on a shared dashboard so another person can take over. */
+  if (activeBuildType !== 'release') return;
+  await setBuildType('release', true);
+}
+
+function applyBuildType() {
+  /* Reflect the active tab without triggering the release unlock dialog. */
   document.querySelectorAll('.build-tab').forEach(tab => {
     const selected = tab.dataset.buildType === activeBuildType;
     tab.classList.toggle('active', selected);
     tab.setAttribute('aria-selected', String(selected));
   });
   applyFilters();
+  showReleaseUser();
+}
+
+async function setBuildType(buildType, forceUnlock = false) {
+  /* Switch between development and release channels without reloading the page. */
+  const wanted = buildType === 'release' ? 'release' : 'dev';
+  // Release channels stay locked until the Manager verifies the release password;
+  // 更换打包人时即使已有 token 也重新走一次校验。
+  if (wanted === 'release' && (forceUnlock || !releaseToken)) {
+    const choice = await askReleaseUnlock();
+    if (!choice) return;
+    const unlock = await fetch('/api/release/unlock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(choice) });
+    // A missing endpoint means the Manager process predates the release gate.
+    if (unlock.status === 404) { window.alert('Manager 未加载口令接口，请重启 Manager 后重试'); return; }
+    if (!unlock.ok) { window.alert(unlock.status === 403 ? '口令错误，无法切换到 Release' : '打包用户名校验失败，无法切换到 Release'); return; }
+    releaseToken = (await unlock.json()).token || '';
+    if (!releaseToken) { window.alert('口令校验失败，无法切换到 Release'); return; }
+    releaseSubmitter = choice.submitter;
+  }
+  activeBuildType = wanted;
+  applyBuildType();
 }
 
 async function loadAgents() {
@@ -161,7 +249,8 @@ async function loadAgents() {
     return `<details class="machine-group online" open><summary><span class="machine-name">${esc(agent.name)}</span><span class="machine-status">在线</span><span class="machine-meta">${esc(agent.hostname)} · ${esc(agent.platform)}</span>${configLink}</summary><div class="machine-channels">${cards || '暂无已配置渠道'}</div></details>`;
   }).join('') || '暂无已配置渠道';
     renderVersionFilter(agents);
-    setBuildType(activeBuildType);
+    // Never reopen the release dialog from a background refresh; only user clicks unlock it.
+    applyBuildType();
   }
   // Agent-side scheduled builds appear without any dashboard action, so always restore newest tasks.
   restoreLatestTasks();
@@ -197,6 +286,7 @@ async function buildProject(key, preRelease = false) {
   if (response.status === 403) {
     // The token expired (for example after a Manager restart); require the password again.
     releaseToken = '';
+    showReleaseUser();
     showTaskMessage(key, '正式包口令已失效，请重新切换 Release 页签后重试');
     return;
   }
@@ -329,6 +419,7 @@ async function openAiReport(taskId) {
 }
 
 document.querySelector('#refresh').onclick = loadAgents;
+loadReleaseSubmitters();
 loadAgents();
 // Refresh live Agent and project membership independently from task polling.
 setInterval(loadAgents, 5000);
