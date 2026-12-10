@@ -108,6 +108,9 @@ class AgentConfig:
             # The Feishu notification switch must stay a real boolean.
             if "notify_feishu" in channel and not isinstance(channel["notify_feishu"], bool):
                 raise ValueError("channel notify_feishu must be a boolean")
+            # The diff-report switch must stay a real boolean; release defaults on when omitted.
+            if "diff_report" in channel and not isinstance(channel["diff_report"], bool):
+                raise ValueError("channel diff_report must be a boolean")
             if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", channel.get("build_method", "")):
                 raise ValueError("invalid Unity build method")
         # Optional release-ticket settings: switch on/off only.

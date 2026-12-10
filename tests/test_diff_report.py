@@ -1,7 +1,14 @@
 """差异详情页与飞书链接的单元测试（标准库 unittest）。"""
 
+import json
+import shutil
+import tempfile
 import unittest
+import uuid
+from pathlib import Path
 
+from agent.config import AgentConfig
+from agent.executor import diff_report_enabled
 from agent.notify import build_feishu_text
 from manager.db import Database
 from shared.report import build_diff_report
@@ -53,6 +60,61 @@ class DiffReportStoreTests(unittest.TestCase):
             self.assertEqual(row["html"], "<h1>差异</h1>")
         finally:
             db.connection.close()
+
+
+class DiffReportSwitchTests(unittest.TestCase):
+    """覆盖差异说明的渠道开关：release 默认开，dev（测试）默认关。"""
+
+    def test_release_channel_defaults_on(self) -> None:
+        """正式渠道不写字段时保持原有行为，默认生成差异说明。"""
+        self.assertTrue(diff_report_enabled({"switch_to": "android_release"}))
+        self.assertTrue(diff_report_enabled({"switch_to": "openharmony_release"}))
+
+    def test_release_channel_can_be_switched_off(self) -> None:
+        """正式渠道显式关闭后不再采集差异。"""
+        self.assertFalse(diff_report_enabled({"switch_to": "android_release", "diff_report": False}))
+
+    def test_test_channel_defaults_off(self) -> None:
+        """测试（dev）渠道默认不采集，保持原有的“不调用 AI”行为。"""
+        self.assertFalse(diff_report_enabled({"switch_to": "android_dev"}))
+        self.assertFalse(diff_report_enabled({"switch_to": "ios_dev"}))
+
+    def test_test_channel_can_be_switched_on(self) -> None:
+        """测试（dev）渠道打开开关后生成差异说明。"""
+        self.assertTrue(diff_report_enabled({"switch_to": "android_dev", "diff_report": True}))
+
+
+class DiffReportConfigTests(unittest.TestCase):
+    """覆盖 Agent 配置保存时对差异说明开关的校验。"""
+
+    def setUp(self) -> None:
+        """每个用例使用独立的临时配置文件。"""
+        self.temp = Path(tempfile.gettempdir()) / f"ab2-diff-switch-{uuid.uuid4().hex}"
+        self.temp.mkdir()
+        self.config = AgentConfig(str(self.temp / "agent.json"))
+        self.base = {
+            "id": "p1", "name": "demo", "path": str(self.temp / "project"), "unity_path": "Unity",
+            "log_path": "log",
+            "channels": [{"name": "android_dev", "platform": "Android", "switch_to": "android_dev",
+                          "branch_filter": "all_dev", "build_method": "HLS_Editor.ExportEditor.BuildFromAB2"}],
+        }
+
+    def tearDown(self) -> None:
+        """清理临时目录。"""
+        shutil.rmtree(self.temp, ignore_errors=True)
+
+    def test_switch_is_saved(self) -> None:
+        """测试渠道打开开关后会写入配置文件。"""
+        channel = {**self.base["channels"][0], "diff_report": True}
+        self.config.save_project({**self.base, "channels": [channel]})
+        saved = json.loads(Path(self.config.path).read_text(encoding="utf-8"))["projects"][0]
+        self.assertTrue(saved["channels"][0]["diff_report"])
+
+    def test_non_boolean_switch_is_rejected(self) -> None:
+        """开关必须是真正的布尔值，避免 "true" 字符串被当成真值。"""
+        channel = {**self.base["channels"][0], "diff_report": "true"}
+        with self.assertRaises(ValueError):
+            self.config.save_project({**self.base, "channels": [channel]})
 
 
 if __name__ == "__main__":

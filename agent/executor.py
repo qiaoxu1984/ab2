@@ -27,6 +27,16 @@ DIFF_MANIFEST_NAME = "PackageManifest_DefaultPackage.version"
 PREPARE_PUBLISH_DIFF_MANIFEST_NAME = "PackageManifest_DefaultPackage_preparepublish.version"
 
 
+def diff_report_enabled(channel: dict[str, Any]) -> bool:
+    """Return whether this channel should collect the per-build diff report.
+
+    release 渠道沿用原有行为，默认开启差异说明；dev（测试）渠道默认关闭，
+    需要在 Agent 配置页的「差异说明」开关里显式打开。
+    """
+    configured = channel.get("diff_report")
+    return is_release_channel(channel) if configured is None else bool(configured)
+
+
 class BuildExecutor:
     """Execute a configured branch/channel build and emit structured events."""
 
@@ -136,8 +146,9 @@ class BuildExecutor:
             current_stage = "git"
             self._wait_before_next_stage()
             self._event(task_id, "status", sequence, stage=current_stage, message="syncing branch")
-            # release 渠道的飞书通知要带"自上次打包以来"的差异，先记录同步前基准。
-            track_changes = is_release_channel(channel) and bool(channel.get("notify_feishu"))
+            # 飞书通知里要带"自上次打包以来"的差异，先记录同步前基准。
+            # release 渠道默认开启差异说明，dev（测试）渠道按渠道开关决定。
+            track_changes = bool(channel.get("notify_feishu")) and diff_report_enabled(channel)
             baseline_sha = ""
             baseline_branch = ""
             if track_changes:
